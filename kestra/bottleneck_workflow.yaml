@@ -6,275 +6,315 @@ triggers:
     type: io.kestra.plugin.core.trigger.Schedule
     cron: "0 9 15 * *"
 
-variables:
-  base_path: "/app/project10-bottleneck/data"
-  raw_path: "{{ vars.base_path }}/raw"
-  output_path: "{{ vars.base_path }}/outputs"
-  runtime_path: "{{ vars.base_path }}/runtime"
-  duckdb_path: "{{ vars.runtime_path }}/bottleneck.duckdb"
-
 tasks:
-  - id: init_paths
-    type: io.kestra.plugin.scripts.python.Script
-    containerImage: python:3.11-slim
-    beforeCommands:
-      - pip install pandas duckdb openpyxl
-    script: |
-      import os
+  - id: pipeline
+    type: io.kestra.plugin.core.flow.WorkingDirectory
+    namespaceFiles:
+      enabled: true
+      include:
+        - Fichier_erp.xlsx
+        - fichier_liaison.xlsx
+        - Fichier_web.xlsx
+    outputFiles:
+      - premium_wines.csv
+      - ordinary_wines.csv
+      - revenue_report.xlsx
 
-      for path in [
-          "{{ vars.output_path }}",
-          "{{ vars.runtime_path }}"
-      ]:
-          os.makedirs(path, exist_ok=True)
+    tasks:
+      - id: inspect_workdir
+        type: io.kestra.plugin.scripts.python.Script
+        containerImage: python:3.11-slim
+        beforeCommands:
+          - pip install pandas duckdb openpyxl
+        script: |
+          import os
 
-      print("Runtime directories ready")
+          print("cwd:", os.getcwd())
+          print("files in cwd:", sorted(os.listdir(".")))
+          print("erp exists:", os.path.exists("Fichier_erp.xlsx"))
+          print("liaison exists:", os.path.exists("fichier_liaison.xlsx"))
+          print("web exists:", os.path.exists("Fichier_web.xlsx"))
 
-  - id: load_raw_tables
-    type: io.kestra.plugin.scripts.python.Script
-    containerImage: python:3.11-slim
-    beforeCommands:
-      - pip install pandas duckdb openpyxl
-    retry:
-      type: constant
-      interval: PT30S
-      maxAttempt: 2
-    script: |
-      import pandas as pd
-      import duckdb
+      - id: load_raw_tables
+        type: io.kestra.plugin.scripts.python.Script
+        containerImage: python:3.11-slim
+        beforeCommands:
+          - pip install pandas duckdb openpyxl
+        retry:
+          type: constant
+          interval: PT30S
+          maxAttempt: 2
+        script: |
+          import pandas as pd
+          import duckdb
 
-      duckdb_path = "{{ vars.duckdb_path }}"
+          erp = pd.read_excel("Fichier_erp.xlsx")
+          liaison = pd.read_excel("fichier_liaison.xlsx")
+          web = pd.read_excel("Fichier_web.xlsx")
 
-      erp_path = "{{ vars.raw_path }}/Fichier_erp.xlsx"
-      liaison_path = "{{ vars.raw_path }}/fichier_liaison.xlsx"
-      web_path = "{{ vars.raw_path }}/Fichier_web.xlsx"
+          con = duckdb.connect("bottleneck.duckdb")
 
-      erp = pd.read_excel(erp_path)
-      liaison = pd.read_excel(liaison_path)
-      web = pd.read_excel(web_path)
+          con.register("erp_df", erp)
+          con.register("liaison_df", liaison)
+          con.register("web_df", web)
 
-      con = duckdb.connect(duckdb_path)
+          con.execute("CREATE OR REPLACE TABLE erp_raw AS SELECT * FROM erp_df")
+          con.execute("CREATE OR REPLACE TABLE liaison_raw AS SELECT * FROM liaison_df")
+          con.execute("CREATE OR REPLACE TABLE web_raw AS SELECT * FROM web_df")
 
-      con.register("erp_df", erp)
-      con.register("liaison_df", liaison)
-      con.register("web_df", web)
+          con.close()
+          print("Raw tables loaded")
 
-      con.execute("CREATE OR REPLACE TABLE erp_raw AS SELECT * FROM erp_df")
-      con.execute("CREATE OR REPLACE TABLE liaison_raw AS SELECT * FROM liaison_df")
-      con.execute("CREATE OR REPLACE TABLE web_raw AS SELECT * FROM web_df")
+      - id: build_erp_clean
+        type: io.kestra.plugin.scripts.python.Script
+        containerImage: python:3.11-slim
+        beforeCommands:
+          - pip install duckdb
+        script: |
+          import duckdb
 
-      con.close()
-      print("Raw tables loaded into DuckDB")
+          con = duckdb.connect("bottleneck.duckdb")
+          con.execute("""
+              CREATE OR REPLACE TABLE erp_clean AS
+              SELECT
+                  product_id,
+                  onsale_web,
+                  price,
+                  stock_quantity,
+                  stock_status
+              FROM (
+                  SELECT
+                      *,
+                      ROW_NUMBER() OVER (
+                          PARTITION BY product_id
+                          ORDER BY product_id
+                      ) AS rn
+                  FROM erp_raw
+              )
+              WHERE rn = 1
+          """)
+          con.close()
+          print("erp_clean built")
 
-  - id: build_erp_clean
-    type: io.kestra.plugin.jdbc.duckdb.Query
-    url: "jdbc:duckdb:{{ vars.duckdb_path }}"
-    sql: |
-      CREATE OR REPLACE TABLE erp_clean AS
-      SELECT
-          product_id,
-          onsale_web,
-          price,
-          stock_quantity,
-          stock_status
-      FROM (
-          SELECT
-              *,
-              ROW_NUMBER() OVER (
-                  PARTITION BY product_id
-                  ORDER BY product_id
-              ) AS rn
-          FROM erp_raw
-      )
-      WHERE rn = 1;
+      - id: build_liaison_clean
+        type: io.kestra.plugin.scripts.python.Script
+        containerImage: python:3.11-slim
+        beforeCommands:
+          - pip install duckdb
+        script: |
+          import duckdb
 
-  - id: build_liaison_clean
-    type: io.kestra.plugin.jdbc.duckdb.Query
-    url: "jdbc:duckdb:{{ vars.duckdb_path }}"
-    sql: |
-      CREATE OR REPLACE TABLE liaison_clean AS
-      SELECT
-          product_id,
-          id_web
-      FROM (
-          SELECT
-              *,
-              ROW_NUMBER() OVER (
-                  PARTITION BY product_id
-                  ORDER BY product_id
-              ) AS rn
-          FROM liaison_raw
-      )
-      WHERE rn = 1;
+          con = duckdb.connect("bottleneck.duckdb")
+          con.execute("""
+              CREATE OR REPLACE TABLE liaison_clean AS
+              SELECT
+                  product_id,
+                  id_web
+              FROM (
+                  SELECT
+                      *,
+                      ROW_NUMBER() OVER (
+                          PARTITION BY product_id
+                          ORDER BY product_id
+                      ) AS rn
+                  FROM liaison_raw
+              )
+              WHERE rn = 1
+          """)
+          con.close()
+          print("liaison_clean built")
 
-  - id: build_web_clean
-    type: io.kestra.plugin.jdbc.duckdb.Query
-    url: "jdbc:duckdb:{{ vars.duckdb_path }}"
-    sql: |
-      CREATE OR REPLACE TABLE web_clean AS
-      SELECT
-          CAST(sku AS VARCHAR) AS sku,
-          post_title,
-          total_sales,
-          post_name,
-          post_status,
-          post_modified
-      FROM (
-          SELECT
-              *,
-              ROW_NUMBER() OVER (
-                  PARTITION BY CAST(sku AS VARCHAR)
-                  ORDER BY CAST(post_modified AS TIMESTAMP) DESC
-              ) AS rn
-          FROM web_raw
-          WHERE post_type = 'product'
-            AND sku IS NOT NULL
-      )
-      WHERE rn = 1;
+      - id: build_web_clean
+        type: io.kestra.plugin.scripts.python.Script
+        containerImage: python:3.11-slim
+        beforeCommands:
+          - pip install duckdb
+        script: |
+          import duckdb
 
-  - id: build_product_master
-    type: io.kestra.plugin.jdbc.duckdb.Query
-    url: "jdbc:duckdb:{{ vars.duckdb_path }}"
-    sql: |
-      CREATE OR REPLACE TABLE product_master AS
-      SELECT
-          e.product_id,
-          l.id_web,
-          w.sku,
-          w.post_title,
-          e.price,
-          w.total_sales,
-          e.onsale_web,
-          e.stock_quantity,
-          e.stock_status
-      FROM erp_clean e
-      INNER JOIN liaison_clean l
-          ON e.product_id = l.product_id
-      INNER JOIN web_clean w
-          ON CAST(l.id_web AS VARCHAR) = w.sku;
+          con = duckdb.connect("bottleneck.duckdb")
+          con.execute("""
+              CREATE OR REPLACE TABLE web_clean AS
+              SELECT
+                  CAST(sku AS VARCHAR) AS sku,
+                  post_title,
+                  total_sales,
+                  post_name,
+                  post_status,
+                  post_modified
+              FROM (
+                  SELECT
+                      *,
+                      ROW_NUMBER() OVER (
+                          PARTITION BY CAST(sku AS VARCHAR)
+                          ORDER BY CAST(post_modified AS TIMESTAMP) DESC
+                      ) AS rn
+                  FROM web_raw
+                  WHERE post_type = 'product'
+                    AND sku IS NOT NULL
+              )
+              WHERE rn = 1
+          """)
+          con.close()
+          print("web_clean built")
 
-  - id: build_revenue_by_product
-    type: io.kestra.plugin.jdbc.duckdb.Query
-    url: "jdbc:duckdb:{{ vars.duckdb_path }}"
-    sql: |
-      CREATE OR REPLACE TABLE revenue_by_product AS
-      SELECT
-          product_id,
-          id_web,
-          sku,
-          post_title,
-          price,
-          total_sales,
-          price * total_sales AS revenue
-      FROM product_master;
+      - id: build_product_master
+        type: io.kestra.plugin.scripts.python.Script
+        containerImage: python:3.11-slim
+        beforeCommands:
+          - pip install duckdb
+        script: |
+          import duckdb
 
-  - id: build_revenue_total
-    type: io.kestra.plugin.jdbc.duckdb.Query
-    url: "jdbc:duckdb:{{ vars.duckdb_path }}"
-    sql: |
-      CREATE OR REPLACE TABLE revenue_total AS
-      SELECT
-          SUM(revenue) AS total_revenue
-      FROM revenue_by_product;
+          con = duckdb.connect("bottleneck.duckdb")
+          con.execute("""
+              CREATE OR REPLACE TABLE product_master AS
+              SELECT
+                  e.product_id,
+                  l.id_web,
+                  w.sku,
+                  w.post_title,
+                  e.price,
+                  w.total_sales,
+                  e.onsale_web,
+                  e.stock_quantity,
+                  e.stock_status
+              FROM erp_clean e
+              INNER JOIN liaison_clean l
+                  ON e.product_id = l.product_id
+              INNER JOIN web_clean w
+                  ON CAST(l.id_web AS VARCHAR) = w.sku
+          """)
+          con.close()
+          print("product_master built")
 
-  - id: classify_wines
-    type: io.kestra.plugin.scripts.python.Script
-    containerImage: python:3.11-slim
-    beforeCommands:
-      - pip install pandas duckdb openpyxl
-    retry:
-      type: constant
-      interval: PT30S
-      maxAttempt: 2
-    script: |
-      import pandas as pd
-      import duckdb
-      import os
+      - id: build_revenue_by_product
+        type: io.kestra.plugin.scripts.python.Script
+        containerImage: python:3.11-slim
+        beforeCommands:
+          - pip install duckdb
+        script: |
+          import duckdb
 
-      duckdb_path = "{{ vars.duckdb_path }}"
-      output_path = "{{ vars.output_path }}"
+          con = duckdb.connect("bottleneck.duckdb")
+          con.execute("""
+              CREATE OR REPLACE TABLE revenue_by_product AS
+              SELECT
+                  product_id,
+                  id_web,
+                  sku,
+                  post_title,
+                  price,
+                  total_sales,
+                  price * total_sales AS revenue
+              FROM product_master
+          """)
+          con.close()
+          print("revenue_by_product built")
 
-      con = duckdb.connect(duckdb_path)
+      - id: build_revenue_total
+        type: io.kestra.plugin.scripts.python.Script
+        containerImage: python:3.11-slim
+        beforeCommands:
+          - pip install duckdb
+        script: |
+          import duckdb
 
-      df = con.execute("""
-          SELECT
-              product_id,
-              id_web,
-              sku,
-              post_title,
-              price,
-              total_sales,
-              onsale_web,
-              stock_quantity,
-              stock_status
-          FROM product_master
-      """).df()
+          con = duckdb.connect("bottleneck.duckdb")
+          con.execute("""
+              CREATE OR REPLACE TABLE revenue_total AS
+              SELECT
+                  SUM(revenue) AS total_revenue
+              FROM revenue_by_product
+          """)
+          con.close()
+          print("revenue_total built")
 
-      mean_price = df["price"].mean()
-      std_price = df["price"].std(ddof=0)
+      - id: classify_wines
+        type: io.kestra.plugin.scripts.python.Script
+        containerImage: python:3.11-slim
+        beforeCommands:
+          - pip install pandas duckdb openpyxl
+        retry:
+          type: constant
+          interval: PT30S
+          maxAttempt: 2
+        script: |
+          import pandas as pd
+          import duckdb
 
-      if std_price == 0 or pd.isna(std_price):
-          df["z_score"] = 0.0
-      else:
-          df["z_score"] = (df["price"] - mean_price) / std_price
+          con = duckdb.connect("bottleneck.duckdb")
 
-      premium_df = df[df["z_score"] > 2].copy()
-      ordinary_df = df[df["z_score"] <= 2].copy()
+          df = con.execute("""
+              SELECT
+                  product_id,
+                  id_web,
+                  sku,
+                  post_title,
+                  price,
+                  total_sales,
+                  onsale_web,
+                  stock_quantity,
+                  stock_status
+              FROM product_master
+          """).df()
 
-      premium_df.to_csv(
-          os.path.join(output_path, "premium_wines.csv"),
-          index=False
-      )
-      ordinary_df.to_csv(
-          os.path.join(output_path, "ordinary_wines.csv"),
-          index=False
-      )
+          mean_price = df["price"].mean()
+          std_price = df["price"].std(ddof=0)
 
-      con.close()
+          if std_price == 0 or pd.isna(std_price):
+              df["z_score"] = 0.0
+          else:
+              df["z_score"] = (df["price"] - mean_price) / std_price
 
-      print(f"Premium wines: {len(premium_df)}")
-      print(f"Ordinary wines: {len(ordinary_df)}")
+          premium_df = df[df["z_score"] > 2].copy()
+          ordinary_df = df[df["z_score"] <= 2].copy()
 
-  - id: export_revenue_report
-    type: io.kestra.plugin.scripts.python.Script
-    containerImage: python:3.11-slim
-    retry:
-      type: constant
-      interval: PT30S
-      maxAttempt: 2
-    script: |
-      import pandas as pd
-      import duckdb
-      import os
+          premium_df.to_csv("premium_wines.csv", index=False)
+          ordinary_df.to_csv("ordinary_wines.csv", index=False)
 
-      duckdb_path = "{{ vars.duckdb_path }}"
-      output_path = "{{ vars.output_path }}"
-      excel_path = os.path.join(output_path, "revenue_report.xlsx")
+          con.close()
 
-      con = duckdb.connect(duckdb_path)
+          print(f"Premium wines: {len(premium_df)}")
+          print(f"Ordinary wines: {len(ordinary_df)}")
 
-      revenue_by_product = con.execute("""
-          SELECT *
-          FROM revenue_by_product
-          ORDER BY revenue DESC, product_id
-      """).df()
+      - id: export_revenue_report
+        type: io.kestra.plugin.scripts.python.Script
+        containerImage: python:3.11-slim
+        beforeCommands:
+          - pip install pandas duckdb openpyxl
+        retry:
+          type: constant
+          interval: PT30S
+          maxAttempt: 2
+        script: |
+          import pandas as pd
+          import duckdb
 
-      revenue_total = con.execute("""
-          SELECT *
-          FROM revenue_total
-      """).df()
+          con = duckdb.connect("bottleneck.duckdb")
 
-      with pd.ExcelWriter(excel_path, engine="openpyxl") as writer:
-          revenue_by_product.to_excel(
-              writer,
-              sheet_name="revenue_by_product",
-              index=False
-          )
-          revenue_total.to_excel(
-              writer,
-              sheet_name="revenue_total",
-              index=False
-          )
+          revenue_by_product = con.execute("""
+              SELECT *
+              FROM revenue_by_product
+              ORDER BY revenue DESC, product_id
+          """).df()
 
-      con.close()
-      print(f"Excel report written to {excel_path}")
+          revenue_total = con.execute("""
+              SELECT *
+              FROM revenue_total
+          """).df()
+
+          with pd.ExcelWriter("revenue_report.xlsx", engine="openpyxl") as writer:
+              revenue_by_product.to_excel(
+                  writer,
+                  sheet_name="revenue_by_product",
+                  index=False
+              )
+              revenue_total.to_excel(
+                  writer,
+                  sheet_name="revenue_total",
+                  index=False
+              )
+
+          con.close()
+          print("revenue_report.xlsx written")
