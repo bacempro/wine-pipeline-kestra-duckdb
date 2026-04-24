@@ -253,7 +253,7 @@ tasks:
 
                     COPY (
                         SELECT
-                            CAST(sku AS VARCHAR) AS sku,
+                            TRY_CAST(sku AS INTEGER) AS sku,
                             post_title,
                             COALESCE(CAST(total_sales AS DOUBLE), 0.0) AS total_sales,
                             post_name,
@@ -355,7 +355,7 @@ tasks:
                         INNER JOIN liaison_clean l
                             ON e.product_id = l.product_id
                         INNER JOIN web_deduplicated w
-                            ON CAST(l.id_web AS VARCHAR) = CAST(w.sku AS VARCHAR)
+                            ON l.id_web = w.sku
                         ORDER BY e.product_id
                     ) TO 'product_master.csv' (HEADER, DELIMITER ',');
                 """)
