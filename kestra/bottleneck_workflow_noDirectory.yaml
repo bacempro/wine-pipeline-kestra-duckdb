@@ -1,0 +1,660 @@
+id: bottleneck_nominal
+namespace: project10.bottleneck
+
+variables:
+  raw_data_dir: /app/project10-bottleneck/data
+
+triggers:
+  - id: monthly_run
+    type: io.kestra.plugin.core.trigger.Schedule
+    cron: "0 9 15 * *"
+
+tasks:
+  - id: workflow_dag
+    type: io.kestra.plugin.core.flow.Dag
+    tasks:
+      - task:
+          id: load_raw_sources
+          type: io.kestra.plugin.scripts.python.Script
+          containerImage: python:3.11-slim
+          beforeCommands:
+            - pip install pandas openpyxl
+          inputFiles:
+            Fichier_erp.xlsx: "file://{{ vars.raw_data_dir }}/raw/Fichier_erp.xlsx"
+            fichier_liaison.xlsx: "file://{{ vars.raw_data_dir }}/raw/fichier_liaison.xlsx"
+            Fichier_web.xlsx: "file://{{ vars.raw_data_dir }}/raw/Fichier_web.xlsx"
+          outputFiles:
+            - erp_raw.csv
+            - liaison_raw.csv
+            - web_raw.csv
+          retry:
+            type: constant
+            interval: PT30S
+            maxAttempt: 2
+          script: |
+            import os
+            import pandas as pd
+
+            required_files = [
+                "Fichier_erp.xlsx",
+                "fichier_liaison.xlsx",
+                "Fichier_web.xlsx",
+            ]
+            missing = [path for path in required_files if not os.path.exists(path)]
+            if missing:
+                raise FileNotFoundError(f"Missing source file(s): {missing}")
+
+            erp = pd.read_excel("Fichier_erp.xlsx")
+            liaison = pd.read_excel("fichier_liaison.xlsx")
+            web = pd.read_excel("Fichier_web.xlsx")
+
+            erp.to_csv("erp_raw.csv", index=False)
+            liaison.to_csv("liaison_raw.csv", index=False)
+            web.to_csv("web_raw.csv", index=False)
+
+            print(f"erp_raw rows: {len(erp)}")
+            print(f"liaison_raw rows: {len(liaison)}")
+            print(f"web_raw rows: {len(web)}")
+
+      - task:
+          id: erp_clean
+          type: io.kestra.plugin.scripts.python.Script
+          containerImage: python:3.11-slim
+          beforeCommands:
+            - pip install duckdb
+          inputFiles:
+            erp_raw.csv: "{{ outputs.load_raw_sources.outputFiles['erp_raw.csv'] }}"
+          outputFiles:
+            - erp_clean.csv
+          retry:
+            type: constant
+            interval: PT30S
+            maxAttempt: 2
+          script: |
+            import duckdb
+
+            con = duckdb.connect()
+            con.execute("""
+                CREATE OR REPLACE TABLE erp_raw AS
+                SELECT * FROM read_csv_auto('erp_raw.csv', header = true);
+
+                COPY (
+                    SELECT
+                        product_id,
+                        onsale_web,
+                        price,
+                        stock_quantity,
+                        stock_status
+                    FROM (
+                        SELECT
+                            *,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY product_id
+                                ORDER BY product_id
+                            ) AS rn
+                        FROM erp_raw
+                        WHERE product_id IS NOT NULL
+                          AND price IS NOT NULL
+                    )
+                    WHERE rn = 1
+                    ORDER BY product_id
+                ) TO 'erp_clean.csv' (HEADER, DELIMITER ',');
+            """)
+            count = con.execute("SELECT COUNT(*) FROM read_csv_auto('erp_clean.csv', header = true)").fetchone()[0]
+            print(f"erp_clean rows: {count}")
+            con.close()
+        dependsOn:
+          - load_raw_sources
+
+      - task:
+          id: test_erp_clean
+          type: io.kestra.plugin.scripts.python.Script
+          containerImage: python:3.11-slim
+          beforeCommands:
+            - pip install duckdb
+          inputFiles:
+            erp_clean.csv: "{{ outputs.erp_clean.outputFiles['erp_clean.csv'] }}"
+          script: |
+            import duckdb
+
+            EXPECTED_ROWS = 825
+            con = duckdb.connect()
+            con.execute("CREATE OR REPLACE TABLE erp_clean AS SELECT * FROM read_csv_auto('erp_clean.csv', header = true)")
+
+            checks = {
+                "row_count": con.execute("SELECT COUNT(*) FROM erp_clean").fetchone()[0],
+                "duplicate_product_id": con.execute("""
+                    SELECT COUNT(*) FROM (
+                        SELECT product_id FROM erp_clean GROUP BY product_id HAVING COUNT(*) > 1
+                    )
+                """).fetchone()[0],
+                "missing_product_id": con.execute("SELECT COUNT(*) FROM erp_clean WHERE product_id IS NULL").fetchone()[0],
+                "missing_price": con.execute("SELECT COUNT(*) FROM erp_clean WHERE price IS NULL").fetchone()[0],
+            }
+
+            assert checks["row_count"] == EXPECTED_ROWS, f"erp_clean row count failed: {checks}"
+            assert checks["duplicate_product_id"] == 0, f"erp_clean duplicate product_id failed: {checks}"
+            assert checks["missing_product_id"] == 0, f"erp_clean missing product_id failed: {checks}"
+            assert checks["missing_price"] == 0, f"erp_clean missing price failed: {checks}"
+
+            print("test_erp_clean passed", checks)
+            con.close()
+        dependsOn:
+          - erp_clean
+
+      - task:
+          id: liaison_clean
+          type: io.kestra.plugin.scripts.python.Script
+          containerImage: python:3.11-slim
+          beforeCommands:
+            - pip install duckdb
+          inputFiles:
+            liaison_raw.csv: "{{ outputs.load_raw_sources.outputFiles['liaison_raw.csv'] }}"
+          outputFiles:
+            - liaison_clean.csv
+          retry:
+            type: constant
+            interval: PT30S
+            maxAttempt: 2
+          script: |
+            import duckdb
+
+            con = duckdb.connect()
+            con.execute("""
+                CREATE OR REPLACE TABLE liaison_raw AS
+                SELECT * FROM read_csv_auto('liaison_raw.csv', header = true);
+
+                COPY (
+                    SELECT
+                        CAST(product_id AS INTEGER) AS product_id,
+                        TRY_CAST(
+                            REGEXP_REPLACE(TRIM(CAST(id_web AS VARCHAR)), '-1$', '')
+                            AS INTEGER
+                        ) AS id_web
+                    FROM (
+                        SELECT
+                            *,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY product_id
+                                ORDER BY product_id
+                            ) AS rn
+                        FROM liaison_raw
+                        WHERE product_id IS NOT NULL
+                    )
+                    WHERE rn = 1
+                    ORDER BY product_id
+                ) TO 'liaison_clean.csv' (HEADER, DELIMITER ',');
+            """)
+
+            count = con.execute("""
+                SELECT COUNT(*)
+                FROM read_csv_auto('liaison_clean.csv', header = true)
+            """).fetchone()[0]
+
+            print(f"liaison_clean rows: {count}")
+            con.close()
+        dependsOn:
+          - load_raw_sources
+
+      - task:
+          id: test_liaison_clean
+          type: io.kestra.plugin.scripts.python.Script
+          containerImage: python:3.11-slim
+          beforeCommands:
+            - pip install duckdb
+          inputFiles:
+            liaison_clean.csv: "{{ outputs.liaison_clean.outputFiles['liaison_clean.csv'] }}"
+          script: |
+            import duckdb
+
+            EXPECTED_ROWS = 825
+            con = duckdb.connect()
+            con.execute("CREATE OR REPLACE TABLE liaison_clean AS SELECT * FROM read_csv_auto('liaison_clean.csv', header = true)")
+
+            checks = {
+                "row_count": con.execute("SELECT COUNT(*) FROM liaison_clean").fetchone()[0],
+                "duplicate_product_id": con.execute("""
+                    SELECT COUNT(*) FROM (
+                        SELECT product_id FROM liaison_clean GROUP BY product_id HAVING COUNT(*) > 1
+                    )
+                """).fetchone()[0],
+                "missing_product_id": con.execute("SELECT COUNT(*) FROM liaison_clean WHERE product_id IS NULL").fetchone()[0],
+            }
+
+            assert checks["row_count"] == EXPECTED_ROWS, f"liaison_clean row count failed: {checks}"
+            assert checks["duplicate_product_id"] == 0, f"liaison_clean duplicate product_id failed: {checks}"
+            assert checks["missing_product_id"] == 0, f"liaison_clean missing product_id failed: {checks}"
+
+            print("test_liaison_clean passed", checks)
+            con.close()
+        dependsOn:
+          - liaison_clean
+
+      - task:
+          id: web_clean
+          type: io.kestra.plugin.scripts.python.Script
+          containerImage: python:3.11-slim
+          beforeCommands:
+            - pip install duckdb
+          inputFiles:
+            web_raw.csv: "{{ outputs.load_raw_sources.outputFiles['web_raw.csv'] }}"
+          outputFiles:
+            - web_clean.csv
+            - web_deduplicated.csv
+          retry:
+            type: constant
+            interval: PT30S
+            maxAttempt: 2
+          script: |
+            import duckdb
+
+            con = duckdb.connect()
+            con.execute("""
+                CREATE OR REPLACE TABLE web_raw AS
+                SELECT * FROM read_csv_auto('web_raw.csv', header = true);
+
+                COPY (
+                    SELECT *
+                    FROM web_raw
+                    WHERE sku IS NOT NULL
+                    ORDER BY CAST(sku AS VARCHAR), CAST(post_modified AS TIMESTAMP)
+                ) TO 'web_clean.csv' (HEADER, DELIMITER ',');
+
+                COPY (
+                    SELECT
+                        TRY_CAST(sku AS INTEGER) AS sku,
+                        post_title,
+                        COALESCE(CAST(total_sales AS DOUBLE), 0.0) AS total_sales,
+                        post_name,
+                        post_status,
+                        post_type,
+                        CAST(post_modified AS TIMESTAMP) AS post_modified
+                    FROM (
+                        SELECT
+                            *,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY CAST(sku AS VARCHAR)
+                                ORDER BY CAST(post_modified AS TIMESTAMP) DESC
+                            ) AS rn
+                        FROM web_raw
+                        WHERE sku IS NOT NULL
+                          AND post_type = 'product'
+                    )
+                    WHERE rn = 1
+                    ORDER BY CAST(sku AS VARCHAR)
+                ) TO 'web_deduplicated.csv' (HEADER, DELIMITER ',');
+            """)
+            clean_count = con.execute("SELECT COUNT(*) FROM read_csv_auto('web_clean.csv', header = true)").fetchone()[0]
+            dedup_count = con.execute("SELECT COUNT(*) FROM read_csv_auto('web_deduplicated.csv', header = true)").fetchone()[0]
+            print(f"web_clean rows: {clean_count}")
+            print(f"web_deduplicated rows: {dedup_count}")
+            con.close()
+        dependsOn:
+          - load_raw_sources
+
+      - task:
+          id: test_web_clean
+          type: io.kestra.plugin.scripts.python.Script
+          containerImage: python:3.11-slim
+          beforeCommands:
+            - pip install duckdb
+          inputFiles:
+            web_clean.csv: "{{ outputs.web_clean.outputFiles['web_clean.csv'] }}"
+            web_deduplicated.csv: "{{ outputs.web_clean.outputFiles['web_deduplicated.csv'] }}"
+          script: |
+            import duckdb
+
+            EXPECTED_CLEAN_ROWS = 1428
+            EXPECTED_DEDUP_ROWS = 714
+            con = duckdb.connect()
+            con.execute("CREATE OR REPLACE TABLE web_clean AS SELECT * FROM read_csv_auto('web_clean.csv', header = true)")
+            con.execute("CREATE OR REPLACE TABLE web_deduplicated AS SELECT * FROM read_csv_auto('web_deduplicated.csv', header = true)")
+
+            checks = {
+                "clean_row_count": con.execute("SELECT COUNT(*) FROM web_clean").fetchone()[0],
+                "deduplicated_row_count": con.execute("SELECT COUNT(*) FROM web_deduplicated").fetchone()[0]
+            }
+
+            assert checks["clean_row_count"] == EXPECTED_CLEAN_ROWS, f"web_clean row count failed: {checks}"
+            assert checks["deduplicated_row_count"] == EXPECTED_DEDUP_ROWS, f"web_deduplicated row count failed: {checks}"
+
+            print("test_web_clean passed", checks)
+            con.close()
+        dependsOn:
+          - web_clean
+
+      - task:
+          id: product_master
+          type: io.kestra.plugin.scripts.python.Script
+          containerImage: python:3.11-slim
+          beforeCommands:
+            - pip install duckdb
+          inputFiles:
+            erp_clean.csv: "{{ outputs.erp_clean.outputFiles['erp_clean.csv'] }}"
+            liaison_clean.csv: "{{ outputs.liaison_clean.outputFiles['liaison_clean.csv'] }}"
+            web_deduplicated.csv: "{{ outputs.web_clean.outputFiles['web_deduplicated.csv'] }}"
+          outputFiles:
+            - product_master.csv
+          retry:
+            type: constant
+            interval: PT30S
+            maxAttempt: 2
+          script: |
+            import duckdb
+
+            con = duckdb.connect()
+            con.execute("""
+                CREATE OR REPLACE TABLE erp_clean AS SELECT * FROM read_csv_auto('erp_clean.csv', header = true);
+                CREATE OR REPLACE TABLE liaison_clean AS SELECT * FROM read_csv_auto('liaison_clean.csv', header = true);
+                CREATE OR REPLACE TABLE web_deduplicated AS SELECT * FROM read_csv_auto('web_deduplicated.csv', header = true);
+
+                COPY (
+                    SELECT
+                        e.product_id,
+                        l.id_web,
+                        w.sku,
+                        w.post_title,
+                        CAST(e.price AS DOUBLE) AS price,
+                        CAST(w.total_sales AS DOUBLE) AS total_sales,
+                        e.onsale_web,
+                        e.stock_quantity,
+                        e.stock_status,
+                        w.post_type,
+                        w.post_status,
+                        w.post_modified
+                    FROM erp_clean e
+                    INNER JOIN liaison_clean l
+                        ON e.product_id = l.product_id
+                    INNER JOIN web_deduplicated w
+                        ON l.id_web = w.sku
+                    ORDER BY e.product_id
+                ) TO 'product_master.csv' (HEADER, DELIMITER ',');
+            """)
+            count = con.execute("SELECT COUNT(*) FROM read_csv_auto('product_master.csv', header = true)").fetchone()[0]
+            print(f"product_master rows: {count}")
+            con.close()
+        dependsOn:
+          - test_erp_clean
+          - test_liaison_clean
+          - test_web_clean
+
+      - task:
+          id: test_join
+          type: io.kestra.plugin.scripts.python.Script
+          containerImage: python:3.11-slim
+          beforeCommands:
+            - pip install duckdb
+          inputFiles:
+            product_master.csv: "{{ outputs.product_master.outputFiles['product_master.csv'] }}"
+          script: |
+            import duckdb
+
+            EXPECTED_MERGED_ROWS = 714
+            con = duckdb.connect()
+            con.execute("CREATE OR REPLACE TABLE product_master AS SELECT * FROM read_csv_auto('product_master.csv', header = true)")
+
+            checks = {
+                "merged_row_count": con.execute("SELECT COUNT(*) FROM product_master").fetchone()[0],
+                "duplicate_product_id": con.execute("""
+                    SELECT COUNT(*) FROM (
+                        SELECT product_id FROM product_master GROUP BY product_id HAVING COUNT(*) > 1
+                    )
+                """).fetchone()[0],
+                "missing_required_keys": con.execute("""
+                    SELECT COUNT(*) FROM product_master
+                    WHERE product_id IS NULL OR id_web IS NULL OR sku IS NULL
+                """).fetchone()[0],
+                "missing_business_columns": con.execute("""
+                    SELECT COUNT(*) FROM product_master
+                    WHERE price IS NULL OR total_sales IS NULL OR post_title IS NULL
+                """).fetchone()[0],
+            }
+
+            assert checks["merged_row_count"] == EXPECTED_MERGED_ROWS, f"product_master row count failed: {checks}"
+            assert checks["duplicate_product_id"] == 0, f"product_master product_id uniqueness failed: {checks}"
+            assert checks["missing_required_keys"] == 0, f"product_master required key null test failed: {checks}"
+            assert checks["missing_business_columns"] == 0, f"product_master required business column null test failed: {checks}"
+
+            print("test_join passed", checks)
+            con.close()
+        dependsOn:
+          - product_master
+
+      - task:
+          id: revenue_by_product
+          type: io.kestra.plugin.scripts.python.Script
+          containerImage: python:3.11-slim
+          beforeCommands:
+            - pip install duckdb
+          inputFiles:
+            product_master.csv: "{{ outputs.product_master.outputFiles['product_master.csv'] }}"
+          outputFiles:
+            - revenue_by_product.csv
+            - revenue_total.csv
+          retry:
+            type: constant
+            interval: PT30S
+            maxAttempt: 2
+          script: |
+            import duckdb
+
+            con = duckdb.connect()
+            con.execute("""
+                CREATE OR REPLACE TABLE product_master AS SELECT * FROM read_csv_auto('product_master.csv', header = true);
+
+                COPY (
+                    SELECT
+                        product_id,
+                        id_web,
+                        sku,
+                        post_title,
+                        price,
+                        total_sales,
+                        price * total_sales AS revenue
+                    FROM product_master
+                    ORDER BY revenue DESC, product_id
+                ) TO 'revenue_by_product.csv' (HEADER, DELIMITER ',');
+
+                COPY (
+                    SELECT SUM(revenue) AS total_revenue
+                    FROM read_csv_auto('revenue_by_product.csv', header = true)
+                ) TO 'revenue_total.csv' (HEADER, DELIMITER ',');
+            """)
+            total = con.execute("SELECT total_revenue FROM read_csv_auto('revenue_total.csv', header = true)").fetchone()[0]
+            print(f"total revenue: {total:.2f}")
+            con.close()
+        dependsOn:
+          - test_join
+
+      - task:
+          id: test_revenue
+          type: io.kestra.plugin.scripts.python.Script
+          containerImage: python:3.11-slim
+          beforeCommands:
+            - pip install duckdb
+          inputFiles:
+            revenue_by_product.csv: "{{ outputs.revenue_by_product.outputFiles['revenue_by_product.csv'] }}"
+            revenue_total.csv: "{{ outputs.revenue_by_product.outputFiles['revenue_total.csv'] }}"
+          script: |
+            import duckdb
+
+            EXPECTED_TOTAL_REVENUE = 70568.60
+            TOLERANCE = 0.01
+            con = duckdb.connect()
+            con.execute("CREATE OR REPLACE TABLE revenue_by_product AS SELECT * FROM read_csv_auto('revenue_by_product.csv', header = true)")
+            con.execute("CREATE OR REPLACE TABLE revenue_total AS SELECT * FROM read_csv_auto('revenue_total.csv', header = true)")
+
+            checks = {
+                "bad_formula_rows": con.execute("""
+                    SELECT COUNT(*) FROM revenue_by_product
+                    WHERE ABS(revenue - (price * total_sales)) > 0.000001
+                """).fetchone()[0],
+                "sum_per_product": con.execute("SELECT SUM(revenue) FROM revenue_by_product").fetchone()[0],
+                "stored_total": con.execute("SELECT total_revenue FROM revenue_total").fetchone()[0],
+            }
+            checks["sum_vs_stored_delta"] = abs(checks["sum_per_product"] - checks["stored_total"])
+            checks["expected_total_delta"] = checks["stored_total"] - EXPECTED_TOTAL_REVENUE
+
+            assert checks["bad_formula_rows"] == 0, f"revenue formula coherence failed: {checks}"
+            assert checks["sum_vs_stored_delta"] <= TOLERANCE, f"total revenue sum coherence failed: {checks}"
+            assert checks["expected_total_delta"] == 0, f"total revenue expected-value checkpoint failed: {checks}"
+
+            print("test_revenue passed", checks)
+            con.close()
+        dependsOn:
+          - revenue_by_product
+
+      - task:
+          id: export_report
+          type: io.kestra.plugin.scripts.python.Script
+          containerImage: python:3.11-slim
+          beforeCommands:
+            - pip install pandas openpyxl
+          inputFiles:
+            revenue_by_product.csv: "{{ outputs.revenue_by_product.outputFiles['revenue_by_product.csv'] }}"
+            revenue_total.csv: "{{ outputs.revenue_by_product.outputFiles['revenue_total.csv'] }}"
+          outputFiles:
+            - revenue_report.xlsx
+          retry:
+            type: constant
+            interval: PT30S
+            maxAttempt: 2
+          script: |
+            import pandas as pd
+
+            revenue_by_product = pd.read_csv("revenue_by_product.csv")
+            revenue_total = pd.read_csv("revenue_total.csv")
+
+            with pd.ExcelWriter("revenue_report.xlsx", engine="openpyxl") as writer:
+                revenue_by_product.to_excel(writer, sheet_name="revenue_by_product", index=False)
+                revenue_total.to_excel(writer, sheet_name="revenue_total", index=False)
+
+            print("revenue_report.xlsx written")
+        dependsOn:
+          - test_revenue
+
+      - task:
+          id: classify_premium
+          type: io.kestra.plugin.scripts.python.Script
+          containerImage: python:3.11-slim
+          beforeCommands:
+            - pip install pandas
+          inputFiles:
+            product_master.csv: "{{ outputs.product_master.outputFiles['product_master.csv'] }}"
+          outputFiles:
+            - classified_wines.csv
+          retry:
+            type: constant
+            interval: PT30S
+            maxAttempt: 2
+          script: |
+            import pandas as pd
+
+            df = pd.read_csv("product_master.csv")
+            mean_price = df["price"].mean()
+            std_price = df["price"].std(ddof=0)
+
+            if std_price == 0 or pd.isna(std_price):
+                df["z_score"] = 0.0
+            else:
+                df["z_score"] = (df["price"] - mean_price) / std_price
+
+            df["is_premium"] = df["z_score"] > 2
+            df.to_csv("classified_wines.csv", index=False)
+
+            print(f"classified rows: {len(df)}")
+            print(f"premium rows: {int(df['is_premium'].sum())}")
+        dependsOn:
+          - test_join
+
+      - task:
+          id: test_zscore
+          type: io.kestra.plugin.scripts.python.Script
+          containerImage: python:3.11-slim
+          beforeCommands:
+            - pip install pandas
+          inputFiles:
+            classified_wines.csv: "{{ outputs.classify_premium.outputFiles['classified_wines.csv'] }}"
+          script: |
+            import pandas as pd
+
+            EXPECTED_PREMIUM_COUNT = 30
+            TOLERANCE = 0.000001
+
+            df = pd.read_csv("classified_wines.csv")
+            recalculated_std = df["price"].std(ddof=0)
+            if recalculated_std == 0 or pd.isna(recalculated_std):
+                expected_z = pd.Series([0.0] * len(df))
+            else:
+                expected_z = (df["price"] - df["price"].mean()) / recalculated_std
+
+            premium = df[df["is_premium"] == True]
+            ordinary = df[df["is_premium"] == False]
+            overlap = set(premium["product_id"]).intersection(set(ordinary["product_id"]))
+
+            checks = {
+                "bad_zscore_rows": int(((df["z_score"] - expected_z).abs() > TOLERANCE).sum()),
+                "bad_premium_rule_rows": int((df["is_premium"] != (df["z_score"] > 2)).sum()),
+                "premium_count": len(premium),
+                "overlap_count": len(overlap),
+                "partition_count": len(premium) + len(ordinary),
+                "classified_count": len(df),
+            }
+
+            assert checks["bad_zscore_rows"] == 0, f"z-score formula coherence failed: {checks}"
+            assert checks["bad_premium_rule_rows"] == 0, f"premium rule failed: {checks}"
+            assert checks["premium_count"] == EXPECTED_PREMIUM_COUNT, f"premium count checkpoint failed: {checks}"
+            assert checks["overlap_count"] == 0, f"premium/ordinary overlap failed: {checks}"
+            assert checks["partition_count"] == checks["classified_count"], f"partition coverage failed: {checks}"
+
+            print("test_zscore passed", checks)
+        dependsOn:
+          - classify_premium
+
+      - task:
+          id: export_premium
+          type: io.kestra.plugin.scripts.python.Script
+          containerImage: python:3.11-slim
+          beforeCommands:
+            - pip install pandas
+          inputFiles:
+            classified_wines.csv: "{{ outputs.classify_premium.outputFiles['classified_wines.csv'] }}"
+          outputFiles:
+            - premium_wines.csv
+          retry:
+            type: constant
+            interval: PT30S
+            maxAttempt: 2
+          script: |
+            import pandas as pd
+
+            df = pd.read_csv("classified_wines.csv")
+            premium = df[df["is_premium"] == True].copy()
+            premium.to_csv("premium_wines.csv", index=False)
+            print(f"premium_wines.csv written: {len(premium)} rows")
+        dependsOn:
+          - test_zscore
+
+      - task:
+          id: export_ordinary
+          type: io.kestra.plugin.scripts.python.Script
+          containerImage: python:3.11-slim
+          beforeCommands:
+            - pip install pandas
+          inputFiles:
+            classified_wines.csv: "{{ outputs.classify_premium.outputFiles['classified_wines.csv'] }}"
+          outputFiles:
+            - ordinary_wines.csv
+          retry:
+            type: constant
+            interval: PT30S
+            maxAttempt: 2
+          script: |
+            import pandas as pd
+
+            df = pd.read_csv("classified_wines.csv")
+            ordinary = df[df["is_premium"] == False].copy()
+            ordinary.to_csv("ordinary_wines.csv", index=False)
+            print(f"ordinary_wines.csv written: {len(ordinary)} rows")
+        dependsOn:
+          - test_zscore
