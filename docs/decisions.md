@@ -40,3 +40,14 @@
 - Keep SQL transformations as dedicated Kestra tasks when plugin support allows it.
 - Use Python tasks for Excel ingestion, z-score classification, and Excel export.
 - If DuckDB JDBC plugin is unavailable in the local Kestra install, fallback to Python tasks executing DuckDB SQL is acceptable for the local implementation.
+
+## File staging strategy in Kestra
+- Raw Excel source files are staged into the execution filesystem using Kestra namespace files.
+- The nominal pipeline runs inside a `WorkingDirectory` so child tasks share the same filesystem.
+- All task file paths must be relative to the working directory:
+  - `Fichier_erp.xlsx`
+  - `fichier_liaison.xlsx`
+  - `Fichier_web.xlsx`
+  - `bottleneck.duckdb`
+  - exported CSV/XLSX outputs
+- Do not rely on host bind-mounted paths inside `containerImage` tasks.
