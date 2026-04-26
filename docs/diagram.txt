@@ -1,0 +1,28 @@
+flowchart TD
+    T["Trigger: monthly_run<br/>cron: 0 9 15 * *"] --> D["workflow_dag"]
+
+    D --> L["load_raw_sources"]
+
+    L --> EC["erp_clean"]
+    L --> LC["liaison_clean"]
+    L --> WC["web_clean"]
+
+    EC --> TEC["test_erp_clean"]
+    LC --> TLC["test_liaison_clean"]
+    WC --> TWC["test_web_clean"]
+
+    TEC --> PM["product_master"]
+    TLC --> PM
+    TWC --> PM
+
+    PM --> TJ["test_join"]
+
+    TJ --> RBP["revenue_by_product"]
+    TJ --> CP["classify_premium"]
+
+    RBP --> TR["test_revenue"]
+    TR --> ER["export_report"]
+
+    CP --> TZ["test_zscore"]
+    TZ --> EP["export_premium"]
+    TZ --> EO["export_ordinary"]
