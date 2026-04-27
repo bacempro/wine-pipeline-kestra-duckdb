@@ -85,7 +85,7 @@ tasks:
           type: io.kestra.plugin.scripts.python.Script
           containerImage: python:3.11-slim
           beforeCommands:
-            - pip install duckdb
+            - pip install pandas
           inputFiles:
             erp_clean.csv: "{{ outputs.erp_clean.outputFiles['erp_clean.csv'] }}"
             test_erp_clean.py: "file://{{ vars.python_scripts_dir }}/test_erp_clean.py"
@@ -104,6 +104,8 @@ tasks:
             - pip install duckdb
           inputFiles:
             liaison_raw.csv: "{{ outputs.load_raw_sources.outputFiles['liaison_raw.csv'] }}"
+            run_sql.py: "file://{{ vars.python_scripts_dir }}/run_sql.py"
+            liaison_clean.sql: "file://{{ vars.sql_scripts_dir }}/liaison_clean.sql"
           outputFiles:
             - liaison_clean.csv
           retry:
@@ -111,39 +113,29 @@ tasks:
             interval: PT30S
             maxAttempt: 2
           script: |
+            import subprocess
             import duckdb
 
-            con = duckdb.connect()
-            con.execute("""
-                CREATE OR REPLACE TABLE liaison_raw AS
-                SELECT * FROM read_csv_auto('liaison_raw.csv', header = true);
+            db_path = "liaison_clean.duckdb"
 
-                COPY (
-                    SELECT
-                        product_id,
-                        id_web
-                    FROM (
-                        SELECT
-                            *,
-                            ROW_NUMBER() OVER (
-                                PARTITION BY product_id
-                                ORDER BY product_id
-                            ) AS rn
-                        FROM liaison_raw
-                        WHERE product_id IS NOT NULL
-                    )
-                    WHERE rn = 1
-                    ORDER BY product_id
-                ) TO 'liaison_clean.csv' (HEADER, DELIMITER ',');
-            """)
+            subprocess.run(
+                [
+                    "python",
+                    "run_sql.py",
+                    "--db", db_path,
+                    "--sql-file", "liaison_clean.sql",
+                    "--params", "input_csv=liaison_raw.csv"
+                ],
+                check=True
+            )
 
-            count = con.execute("""
-                SELECT COUNT(*)
-                FROM read_csv_auto('liaison_clean.csv', header = true)
-            """).fetchone()[0]
-
-            print(f"liaison_clean rows: {count}")
-            con.close()
+            con = duckdb.connect(db_path)
+            try:
+                con.execute("COPY liaison_clean TO 'liaison_clean.csv' (HEADER, DELIMITER ',')")
+                count = con.execute("SELECT COUNT(*) FROM liaison_clean").fetchone()[0]
+                print(f"liaison_clean rows: {count}")
+            finally:
+                con.close()
         dependsOn:
           - load_raw_sources
 
@@ -152,32 +144,14 @@ tasks:
           type: io.kestra.plugin.scripts.python.Script
           containerImage: python:3.11-slim
           beforeCommands:
-            - pip install duckdb
+            - pip install pandas
           inputFiles:
             liaison_clean.csv: "{{ outputs.liaison_clean.outputFiles['liaison_clean.csv'] }}"
+            test_liaison_clean.py: "file://{{ vars.python_scripts_dir }}/test_liaison_clean.py"
           script: |
-            import duckdb
-
-            EXPECTED_ROWS = 825
-            con = duckdb.connect()
-            con.execute("CREATE OR REPLACE TABLE liaison_clean AS SELECT * FROM read_csv_auto('liaison_clean.csv', header = true)")
-
-            checks = {
-                "row_count": con.execute("SELECT COUNT(*) FROM liaison_clean").fetchone()[0],
-                "duplicate_product_id": con.execute("""
-                    SELECT COUNT(*) FROM (
-                        SELECT product_id FROM liaison_clean GROUP BY product_id HAVING COUNT(*) > 1
-                    )
-                """).fetchone()[0],
-                "missing_product_id": con.execute("SELECT COUNT(*) FROM liaison_clean WHERE product_id IS NULL").fetchone()[0],
-            }
-
-            assert checks["row_count"] == EXPECTED_ROWS, f"liaison_clean row count failed: {checks}"
-            assert checks["duplicate_product_id"] == 0, f"liaison_clean duplicate product_id failed: {checks}"
-            assert checks["missing_product_id"] == 0, f"liaison_clean missing product_id failed: {checks}"
-
-            print("test_liaison_clean passed", checks)
-            con.close()
+            with open("test_liaison_clean.py", "r", encoding="utf-8") as f:
+              code = compile(f.read(), "test_liaison_clean.py", "exec")
+              exec(code, {"__name__": "__main__"})
         dependsOn:
           - liaison_clean
 
