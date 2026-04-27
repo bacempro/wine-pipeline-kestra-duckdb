@@ -163,6 +163,8 @@ tasks:
             - pip install duckdb
           inputFiles:
             web_raw.csv: "{{ outputs.load_raw_sources.outputFiles['web_raw.csv'] }}"
+            run_sql.py: "file://{{ vars.python_scripts_dir }}/run_sql.py"
+            web_clean.sql: "file://{{ vars.sql_scripts_dir }}/web_clean.sql"
           outputFiles:
             - web_clean.csv
             - web_deduplicated.csv
@@ -171,49 +173,34 @@ tasks:
             interval: PT30S
             maxAttempt: 2
           script: |
+            import subprocess
             import duckdb
 
-            con = duckdb.connect()
-            con.execute("""
-                CREATE OR REPLACE TABLE web_raw AS
-                SELECT * FROM read_csv_auto('web_raw.csv', header = true);
+            db_path = "web_clean.duckdb"
 
-                COPY (
-                    SELECT *
-                    FROM web_raw
-                    WHERE sku IS NOT NULL
-                    ORDER BY CAST(sku AS VARCHAR), CAST(post_modified AS TIMESTAMP)
-                ) TO 'web_clean.csv' (HEADER, DELIMITER ',');
+            subprocess.run(
+                [
+                    "python",
+                    "run_sql.py",
+                    "--db", db_path,
+                    "--sql-file", "web_clean.sql",
+                    "--params", "input_csv=web_raw.csv"
+                ],
+                check=True
+            )
 
-                COPY (
-                    SELECT
-                        sku,
-                        post_title,
-                        COALESCE(CAST(total_sales AS DOUBLE), 0.0) AS total_sales,
-                        post_name,
-                        post_status,
-                        post_type,
-                        CAST(post_modified AS TIMESTAMP) AS post_modified
-                    FROM (
-                        SELECT
-                            *,
-                            ROW_NUMBER() OVER (
-                                PARTITION BY CAST(sku AS VARCHAR)
-                                ORDER BY CAST(post_modified AS TIMESTAMP) DESC
-                            ) AS rn
-                        FROM web_raw
-                        WHERE sku IS NOT NULL
-                          AND post_type = 'product'
-                    )
-                    WHERE rn = 1
-                    ORDER BY CAST(sku AS VARCHAR)
-                ) TO 'web_deduplicated.csv' (HEADER, DELIMITER ',');
-            """)
-            clean_count = con.execute("SELECT COUNT(*) FROM read_csv_auto('web_clean.csv', header = true)").fetchone()[0]
-            dedup_count = con.execute("SELECT COUNT(*) FROM read_csv_auto('web_deduplicated.csv', header = true)").fetchone()[0]
-            print(f"web_clean rows: {clean_count}")
-            print(f"web_deduplicated rows: {dedup_count}")
-            con.close()
+            con = duckdb.connect(db_path)
+            try:
+                con.execute("COPY web_clean TO 'web_clean.csv' (HEADER, DELIMITER ',')")
+                con.execute("COPY web_deduplicated TO 'web_deduplicated.csv' (HEADER, DELIMITER ',')")
+
+                clean_count = con.execute("SELECT COUNT(*) FROM web_clean").fetchone()[0]
+                dedup_count = con.execute("SELECT COUNT(*) FROM web_deduplicated").fetchone()[0]
+
+                print(f"web_clean rows: {clean_count}")
+                print(f"web_deduplicated rows: {dedup_count}")
+            finally:
+                con.close()
         dependsOn:
           - load_raw_sources
 
@@ -222,29 +209,15 @@ tasks:
           type: io.kestra.plugin.scripts.python.Script
           containerImage: python:3.11-slim
           beforeCommands:
-            - pip install duckdb
+            - pip install pandas
           inputFiles:
             web_clean.csv: "{{ outputs.web_clean.outputFiles['web_clean.csv'] }}"
             web_deduplicated.csv: "{{ outputs.web_clean.outputFiles['web_deduplicated.csv'] }}"
+            test_web_clean.py: "file://{{ vars.python_scripts_dir }}/test_web_clean.py"
           script: |
-            import duckdb
-
-            EXPECTED_CLEAN_ROWS = 1428
-            EXPECTED_DEDUP_ROWS = 714
-            con = duckdb.connect()
-            con.execute("CREATE OR REPLACE TABLE web_clean AS SELECT * FROM read_csv_auto('web_clean.csv', header = true)")
-            con.execute("CREATE OR REPLACE TABLE web_deduplicated AS SELECT * FROM read_csv_auto('web_deduplicated.csv', header = true)")
-
-            checks = {
-                "clean_row_count": con.execute("SELECT COUNT(*) FROM web_clean").fetchone()[0],
-                "deduplicated_row_count": con.execute("SELECT COUNT(*) FROM web_deduplicated").fetchone()[0]
-            }
-
-            assert checks["clean_row_count"] == EXPECTED_CLEAN_ROWS, f"web_clean row count failed: {checks}"
-            assert checks["deduplicated_row_count"] == EXPECTED_DEDUP_ROWS, f"web_deduplicated row count failed: {checks}"
-
-            print("test_web_clean passed", checks)
-            con.close()
+            with open("test_web_clean.py", "r", encoding="utf-8") as f:
+              code = compile(f.read(), "test_web_clean.py", "exec")
+              exec(code, {"__name__": "__main__"})
         dependsOn:
           - web_clean
 
