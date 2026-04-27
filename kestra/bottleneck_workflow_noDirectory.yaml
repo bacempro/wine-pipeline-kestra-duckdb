@@ -2,7 +2,9 @@ id: bottleneck_nominal
 namespace: project10.bottleneck
 
 variables:
-  raw_data_dir: /app/project10-bottleneck/data
+  raw_data_dir: /app/project10-bottleneck/data/raw
+  python_scripts_dir: /app/project10-bottleneck/scripts/python
+  sql_scripts_dir: /app/project10-bottleneck/scripts/sql
 
 triggers:
   - id: monthly_run
@@ -20,9 +22,10 @@ tasks:
           beforeCommands:
             - pip install pandas openpyxl
           inputFiles:
-            Fichier_erp.xlsx: "file://{{ vars.raw_data_dir }}/raw/Fichier_erp.xlsx"
-            fichier_liaison.xlsx: "file://{{ vars.raw_data_dir }}/raw/fichier_liaison.xlsx"
-            Fichier_web.xlsx: "file://{{ vars.raw_data_dir }}/raw/Fichier_web.xlsx"
+            Fichier_erp.xlsx: "file://{{ vars.raw_data_dir }}/Fichier_erp.xlsx"
+            fichier_liaison.xlsx: "file://{{ vars.raw_data_dir }}/fichier_liaison.xlsx"
+            Fichier_web.xlsx: "file://{{ vars.raw_data_dir }}/Fichier_web.xlsx"
+            load_raw_sources.py: "file://{{ vars.python_scripts_dir }}/load_raw_sources.py"
           outputFiles:
             - erp_raw.csv
             - liaison_raw.csv
@@ -32,29 +35,9 @@ tasks:
             interval: PT30S
             maxAttempt: 2
           script: |
-            import os
-            import pandas as pd
-
-            required_files = [
-                "Fichier_erp.xlsx",
-                "fichier_liaison.xlsx",
-                "Fichier_web.xlsx",
-            ]
-            missing = [path for path in required_files if not os.path.exists(path)]
-            if missing:
-                raise FileNotFoundError(f"Missing source file(s): {missing}")
-
-            erp = pd.read_excel("Fichier_erp.xlsx")
-            liaison = pd.read_excel("fichier_liaison.xlsx")
-            web = pd.read_excel("Fichier_web.xlsx")
-
-            erp.to_csv("erp_raw.csv", index=False)
-            liaison.to_csv("liaison_raw.csv", index=False)
-            web.to_csv("web_raw.csv", index=False)
-
-            print(f"erp_raw rows: {len(erp)}")
-            print(f"liaison_raw rows: {len(liaison)}")
-            print(f"web_raw rows: {len(web)}")
+            with open("load_raw_sources.py", "r", encoding="utf-8") as f:
+              code = compile(f.read(), "load_raw_sources.py", "exec")
+              exec(code, {"__name__": "__main__"})
 
       - task:
           id: erp_clean
@@ -64,6 +47,8 @@ tasks:
             - pip install duckdb
           inputFiles:
             erp_raw.csv: "{{ outputs.load_raw_sources.outputFiles['erp_raw.csv'] }}"
+            run_sql.py: "file://{{ vars.python_scripts_dir }}/run_sql.py"
+            erp_clean.sql: "file://{{ vars.sql_scripts_dir }}/erp_clean.sql"
           outputFiles:
             - erp_clean.csv
           retry:
@@ -71,38 +56,27 @@ tasks:
             interval: PT30S
             maxAttempt: 2
           script: |
+            import subprocess
             import duckdb
 
-            con = duckdb.connect()
-            con.execute("""
-                CREATE OR REPLACE TABLE erp_raw AS
-                SELECT * FROM read_csv_auto('erp_raw.csv', header = true);
+            db_path = "erp_clean.duckdb"
 
-                COPY (
-                    SELECT
-                        product_id,
-                        onsale_web,
-                        price,
-                        stock_quantity,
-                        stock_status
-                    FROM (
-                        SELECT
-                            *,
-                            ROW_NUMBER() OVER (
-                                PARTITION BY product_id
-                                ORDER BY product_id
-                            ) AS rn
-                        FROM erp_raw
-                        WHERE product_id IS NOT NULL
-                          AND price IS NOT NULL
-                    )
-                    WHERE rn = 1
-                    ORDER BY product_id
-                ) TO 'erp_clean.csv' (HEADER, DELIMITER ',');
-            """)
-            count = con.execute("SELECT COUNT(*) FROM read_csv_auto('erp_clean.csv', header = true)").fetchone()[0]
-            print(f"erp_clean rows: {count}")
-            con.close()
+            subprocess.run(
+                [
+                    "python",
+                    "run_sql.py",
+                    "--db", db_path,
+                    "--sql-file", "erp_clean.sql",
+                    "--params", "input_csv=erp_raw.csv"
+                ],
+                check=True
+            )
+
+            con = duckdb.connect(db_path)
+            try:
+                con.execute("COPY erp_clean TO 'erp_clean.csv' (HEADER, DELIMITER ',')")
+            finally:
+                con.close()
         dependsOn:
           - load_raw_sources
 
@@ -114,31 +88,11 @@ tasks:
             - pip install duckdb
           inputFiles:
             erp_clean.csv: "{{ outputs.erp_clean.outputFiles['erp_clean.csv'] }}"
+            test_erp_clean.py: "file://{{ vars.python_scripts_dir }}/test_erp_clean.py"
           script: |
-            import duckdb
-
-            EXPECTED_ROWS = 825
-            con = duckdb.connect()
-            con.execute("CREATE OR REPLACE TABLE erp_clean AS SELECT * FROM read_csv_auto('erp_clean.csv', header = true)")
-
-            checks = {
-                "row_count": con.execute("SELECT COUNT(*) FROM erp_clean").fetchone()[0],
-                "duplicate_product_id": con.execute("""
-                    SELECT COUNT(*) FROM (
-                        SELECT product_id FROM erp_clean GROUP BY product_id HAVING COUNT(*) > 1
-                    )
-                """).fetchone()[0],
-                "missing_product_id": con.execute("SELECT COUNT(*) FROM erp_clean WHERE product_id IS NULL").fetchone()[0],
-                "missing_price": con.execute("SELECT COUNT(*) FROM erp_clean WHERE price IS NULL").fetchone()[0],
-            }
-
-            assert checks["row_count"] == EXPECTED_ROWS, f"erp_clean row count failed: {checks}"
-            assert checks["duplicate_product_id"] == 0, f"erp_clean duplicate product_id failed: {checks}"
-            assert checks["missing_product_id"] == 0, f"erp_clean missing product_id failed: {checks}"
-            assert checks["missing_price"] == 0, f"erp_clean missing price failed: {checks}"
-
-            print("test_erp_clean passed", checks)
-            con.close()
+            with open("test_erp_clean.py", "r", encoding="utf-8") as f:
+              code = compile(f.read(), "test_erp_clean.py", "exec")
+              exec(code, {"__name__": "__main__"})
         dependsOn:
           - erp_clean
 
