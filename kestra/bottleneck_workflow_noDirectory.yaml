@@ -295,6 +295,8 @@ tasks:
             - pip install duckdb
           inputFiles:
             product_master.csv: "{{ outputs.product_master.outputFiles['product_master.csv'] }}"
+            run_sql.py: "file://{{ vars.python_scripts_dir }}/run_sql.py"
+            revenue_by_product.sql: "file://{{ vars.sql_scripts_dir }}/revenue_by_product.sql"
           outputFiles:
             - revenue_by_product.csv
             - revenue_total.csv
@@ -303,56 +305,31 @@ tasks:
             interval: PT30S
             maxAttempt: 2
           script: |
+            import subprocess
             import duckdb
 
-            con = duckdb.connect()
-            con.execute("""
-                CREATE OR REPLACE TABLE product_master AS
-                SELECT * FROM read_csv_auto('product_master.csv', header = true);
+            db_path = "revenue_by_product.duckdb"
 
-                CREATE OR REPLACE TABLE revenue_base AS
-                SELECT
-                    product_id,
-                    id_web,
-                    sku,
-                    post_title,
-                    CAST(price AS DOUBLE) AS price,
-                    CAST(total_sales AS DOUBLE) AS total_sales
-                FROM (
-                    SELECT
-                        *,
-                        ROW_NUMBER() OVER (
-                            PARTITION BY sku
-                            ORDER BY product_id
-                        ) AS rn
-                    FROM product_master
-                )
-                WHERE rn = 1;
+            subprocess.run(
+                [
+                    "python",
+                    "run_sql.py",
+                    "--db", db_path,
+                    "--sql-file", "revenue_by_product.sql",
+                    "--params", "input_csv=product_master.csv"
+                ],
+                check=True
+            )
 
-                COPY (
-                    SELECT
-                        product_id,
-                        id_web,
-                        sku,
-                        post_title,
-                        price,
-                        total_sales,
-                        price * total_sales AS revenue
-                    FROM revenue_base
-                    ORDER BY revenue DESC, product_id
-                ) TO 'revenue_by_product.csv' (HEADER, DELIMITER ',');
+            con = duckdb.connect(db_path)
+            try:
+                con.execute("COPY revenue_by_product TO 'revenue_by_product.csv' (HEADER, DELIMITER ',')")
+                con.execute("COPY revenue_total TO 'revenue_total.csv' (HEADER, DELIMITER ',')")
 
-                COPY (
-                    SELECT SUM(revenue) AS total_revenue
-                    FROM read_csv_auto('revenue_by_product.csv', header = true)
-                ) TO 'revenue_total.csv' (HEADER, DELIMITER ',');
-            """)
-            total = con.execute("""
-                SELECT total_revenue
-                FROM read_csv_auto('revenue_total.csv', header = true)
-            """).fetchone()[0]
-            print(f"total revenue: {total:.2f}")
-            con.close()
+                total = con.execute("SELECT total_revenue FROM revenue_total").fetchone()[0]
+                print(f"total revenue: {total:.2f}")
+            finally:
+                con.close()
         dependsOn:
           - test_join
 
@@ -361,36 +338,15 @@ tasks:
           type: io.kestra.plugin.scripts.python.Script
           containerImage: python:3.11-slim
           beforeCommands:
-            - pip install duckdb
+            - pip install pandas
           inputFiles:
             revenue_by_product.csv: "{{ outputs.revenue_by_product.outputFiles['revenue_by_product.csv'] }}"
             revenue_total.csv: "{{ outputs.revenue_by_product.outputFiles['revenue_total.csv'] }}"
+            test_revenue.py: "file://{{ vars.python_scripts_dir }}/test_revenue.py"
           script: |
-            import duckdb
-
-            EXPECTED_TOTAL_REVENUE = 70568.60
-            TOLERANCE = 0.01
-            con = duckdb.connect()
-            con.execute("CREATE OR REPLACE TABLE revenue_by_product AS SELECT * FROM read_csv_auto('revenue_by_product.csv', header = true)")
-            con.execute("CREATE OR REPLACE TABLE revenue_total AS SELECT * FROM read_csv_auto('revenue_total.csv', header = true)")
-
-            checks = {
-                "bad_formula_rows": con.execute("""
-                    SELECT COUNT(*) FROM revenue_by_product
-                    WHERE ABS(revenue - (price * total_sales)) > 0.000001
-                """).fetchone()[0],
-                "sum_per_product": con.execute("SELECT SUM(revenue) FROM revenue_by_product").fetchone()[0],
-                "stored_total": con.execute("SELECT total_revenue FROM revenue_total").fetchone()[0],
-            }
-            checks["sum_vs_stored_delta"] = abs(checks["sum_per_product"] - checks["stored_total"])
-            checks["expected_total_delta"] = checks["stored_total"] - EXPECTED_TOTAL_REVENUE
-
-            assert checks["bad_formula_rows"] == 0, f"revenue formula coherence failed: {checks}"
-            assert checks["sum_vs_stored_delta"] <= TOLERANCE, f"total revenue sum coherence failed: {checks}"
-            assert checks["expected_total_delta"] <= TOLERANCE, f"total revenue expected-value checkpoint failed: {checks}"
-
-            print("test_revenue passed", checks)
-            con.close()
+            with open("test_revenue.py", "r", encoding="utf-8") as f:
+              code = compile(f.read(), "test_revenue.py", "exec")
+              exec(code, {"__name__": "__main__"})
         dependsOn:
           - revenue_by_product
 
