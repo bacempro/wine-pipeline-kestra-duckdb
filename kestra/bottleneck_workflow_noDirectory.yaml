@@ -231,6 +231,8 @@ tasks:
             erp_clean.csv: "{{ outputs.erp_clean.outputFiles['erp_clean.csv'] }}"
             liaison_clean.csv: "{{ outputs.liaison_clean.outputFiles['liaison_clean.csv'] }}"
             web_deduplicated.csv: "{{ outputs.web_clean.outputFiles['web_deduplicated.csv'] }}"
+            run_sql.py: "file://{{ vars.python_scripts_dir }}/run_sql.py"
+            product_master.sql: "file://{{ vars.sql_scripts_dir }}/product_master.sql"
           outputFiles:
             - product_master.csv
           retry:
@@ -238,39 +240,32 @@ tasks:
             interval: PT30S
             maxAttempt: 2
           script: |
+            import subprocess
             import duckdb
 
-            con = duckdb.connect()
-            con.execute("""
-                CREATE OR REPLACE TABLE erp_clean AS SELECT * FROM read_csv_auto('erp_clean.csv', header = true);
-                CREATE OR REPLACE TABLE liaison_clean AS SELECT * FROM read_csv_auto('liaison_clean.csv', header = true);
-                CREATE OR REPLACE TABLE web_deduplicated AS SELECT * FROM read_csv_auto('web_deduplicated.csv', header = true);
+            db_path = "product_master.duckdb"
 
-                COPY (
-                    SELECT
-                        e.product_id,
-                        l.id_web,
-                        w.sku,
-                        w.post_title,
-                        CAST(e.price AS DOUBLE) AS price,
-                        CAST(w.total_sales AS DOUBLE) AS total_sales,
-                        e.onsale_web,
-                        e.stock_quantity,
-                        e.stock_status,
-                        w.post_type,
-                        w.post_status,
-                        w.post_modified
-                    FROM erp_clean e
-                    INNER JOIN liaison_clean l
-                        ON e.product_id = l.product_id
-                    INNER JOIN web_deduplicated w
-                        ON l.id_web = w.sku
-                    ORDER BY e.product_id
-                ) TO 'product_master.csv' (HEADER, DELIMITER ',');
-            """)
-            count = con.execute("SELECT COUNT(*) FROM read_csv_auto('product_master.csv', header = true)").fetchone()[0]
-            print(f"product_master rows: {count}")
-            con.close()
+            subprocess.run(
+                [
+                    "python",
+                    "run_sql.py",
+                    "--db", db_path,
+                    "--sql-file", "product_master.sql",
+                    "--params",
+                    "erp_clean_csv=erp_clean.csv",
+                    "liaison_clean_csv=liaison_clean.csv",
+                    "web_deduplicated_csv=web_deduplicated.csv"
+                ],
+                check=True
+            )
+
+            con = duckdb.connect(db_path)
+            try:
+                con.execute("COPY product_master TO 'product_master.csv' (HEADER, DELIMITER ',')")
+                count = con.execute("SELECT COUNT(*) FROM product_master").fetchone()[0]
+                print(f"product_master rows: {count}")
+            finally:
+                con.close()
         dependsOn:
           - test_erp_clean
           - test_liaison_clean
@@ -281,40 +276,14 @@ tasks:
           type: io.kestra.plugin.scripts.python.Script
           containerImage: python:3.11-slim
           beforeCommands:
-            - pip install duckdb
+            - pip install pandas
           inputFiles:
             product_master.csv: "{{ outputs.product_master.outputFiles['product_master.csv'] }}"
+            test_join.py: "file://{{ vars.python_scripts_dir }}/test_join.py"
           script: |
-            import duckdb
-
-            EXPECTED_MERGED_ROWS = 714
-            con = duckdb.connect()
-            con.execute("CREATE OR REPLACE TABLE product_master AS SELECT * FROM read_csv_auto('product_master.csv', header = true)")
-
-            checks = {
-                "merged_row_count": con.execute("SELECT COUNT(*) FROM product_master").fetchone()[0],
-                "duplicate_product_id": con.execute("""
-                    SELECT COUNT(*) FROM (
-                        SELECT product_id FROM product_master GROUP BY product_id HAVING COUNT(*) > 1
-                    )
-                """).fetchone()[0],
-                "missing_required_keys": con.execute("""
-                    SELECT COUNT(*) FROM product_master
-                    WHERE product_id IS NULL OR id_web IS NULL OR sku IS NULL
-                """).fetchone()[0],
-                "missing_business_columns": con.execute("""
-                    SELECT COUNT(*) FROM product_master
-                    WHERE price IS NULL OR total_sales IS NULL OR post_title IS NULL
-                """).fetchone()[0],
-            }
-
-            assert checks["merged_row_count"] == EXPECTED_MERGED_ROWS, f"product_master row count failed: {checks}"
-            assert checks["duplicate_product_id"] == 0, f"product_master product_id uniqueness failed: {checks}"
-            assert checks["missing_required_keys"] == 0, f"product_master required key null test failed: {checks}"
-            assert checks["missing_business_columns"] == 0, f"product_master required business column null test failed: {checks}"
-
-            print("test_join passed", checks)
-            con.close()
+            with open("test_join.py", "r", encoding="utf-8") as f:
+              code = compile(f.read(), "test_join.py", "exec")
+              exec(code, {"__name__": "__main__"})
         dependsOn:
           - product_master
 
