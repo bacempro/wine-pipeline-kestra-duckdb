@@ -1,0 +1,5 @@
+# Normalize line endings: store text as LF in the repo, native checkout on Windows.
+* text=auto eol=lf
+*.xlsx binary
+*.png binary
+*.duckdb binary

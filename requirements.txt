@@ -1,0 +1,5 @@
+# Dependencies for the standalone Python scripts in kestra/scripts/python/.
+# (Inside Kestra these are installed per-task via beforeCommands.)
+pandas>=2.0
+duckdb>=0.10
+openpyxl>=3.1
